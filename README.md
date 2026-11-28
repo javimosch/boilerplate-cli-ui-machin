@@ -28,20 +28,20 @@ The smallest binary in the family — and it links only libc.
 
 ## What it does
 
-- A native CLI: `start` / `stop` / `status` / `version` / `help`.
-- An HTTP server (`start`) that serves a React dashboard at `/` and a JSON API at `/api/*`.
-- A background **daemon** (`start -daemon`) — fork/detach + pid file + `stop`/`status`, implemented through machin's **C FFI** (`fork`, `setsid`, `getpid`, `kill`, `unlink`, `open`).
+- A native CLI: `serve` / `daemon start|stop|status` / `guide` / `help-json` / `version` / `help`.
+- An HTTP server (`serve`) that serves a React dashboard at `/` and a JSON API at `/api/*`.
+- A background **daemon** following [cli-daemon-spec](https://github.com/javimosch/cli-daemon-spec) 2.0: fork/detach, a per-user per-port pid file, and `SIGTERM` only after verification, through machin's **C FFI** (`fork`, `setsid`, `dup2`, `getpid`, `kill`, `unlink`, `open`). Linux (the `open` flags are Linux values).
 
 ## Architecture
 
 ```
 boilerplate-cli-ui-machin/
 ├── src/
-│   ├── main.src     # CLI: args() dispatch, flags ($PORT / -port / -daemon)
+│   ├── main.src     # CLI: args() dispatch, flags (--host / --port)
 │   ├── http.src     # self-contained HTTP server (listen/accept/route), 1 goroutine/conn
-│   ├── api.src      # /api/status + /api/health JSON (json(struct))
+│   ├── api.src      # /api/status, /api/health, /_health JSON
 │   ├── daemon.src   # fork/pidfile/signals via the C FFI
-│   └── sys.src      # extern blocks: libc fork/kill/open/atoi/…
+│   └── sys.src      # extern blocks: libc fork/kill/open/dup2/…
 ├── ui/
 │   └── index.html   # the React 18 + Tailwind UI (edit normally)
 ├── build.sh         # embed ui/index.html, compose sources, compile to native
@@ -51,10 +51,12 @@ boilerplate-cli-ui-machin/
 
 ### How the UI is embedded
 
-`ui/index.html` is a normal HTML file (React from CDN — no npm, no build step). `build.sh` turns it into an MFL string with one line of Python — JSON string escaping is exactly MFL's string-literal escaping:
+`ui/index.html` is a normal HTML file (React from CDN — no npm, no build step). `build.sh` turns it into an MFL string with a few lines of Python. JSON string escaping matches MFL's for quotes, backslashes and newlines, but MFL has no `\uXXXX`, so non-ASCII text must stay raw (`ensure_ascii=False`):
 
 ```python
-print('func index_html() (h) { h = ' + json.dumps(open("ui/index.html").read()) + ' }')
+html = open("ui/index.html", encoding="utf-8").read()
+line = "func index_html() (h) { h = " + json.dumps(html, ensure_ascii=False) + " }\n"
+sys.stdout.buffer.write(line.encode("utf-8"))
 ```
 
 That generated `src/ui_gen.src` is compiled into the binary, so the UI ships *inside* the executable (machin's equivalent of `go:embed`). Edit the HTML, rerun `build.sh`.
@@ -72,14 +74,27 @@ MACHIN=~/ai/machin/machin ./build.sh
 ## Usage
 
 ```bash
-./boilerplate-cli-ui-machin start                # foreground on :8080
-./boilerplate-cli-ui-machin start -port 3000     # custom port
-PORT=3000 ./boilerplate-cli-ui-machin start      # or via $PORT
-./boilerplate-cli-ui-machin start -daemon        # background
-./boilerplate-cli-ui-machin status               # running? (pid)
-./boilerplate-cli-ui-machin stop                 # stop the daemon
+./boilerplate-cli-ui-machin serve                      # foreground on 127.0.0.1:8080
+./boilerplate-cli-ui-machin serve --port 3000          # custom port (or PORT=3000)
+./boilerplate-cli-ui-machin serve --host 0.0.0.0       # every interface (or HOST=0.0.0.0); no authentication
+./boilerplate-cli-ui-machin daemon start --port 3000   # background
+./boilerplate-cli-ui-machin daemon status --port 3000  # exit 0 running, 3 stopped
+./boilerplate-cli-ui-machin daemon stop --port 3000
 ./boilerplate-cli-ui-machin version
 ```
+
+The older `start`, `start -daemon`, `stop` and `status` forms still work as aliases.
+
+### Daemon lifecycle
+
+State lives in `~/.boilerplate-cli-ui-machin/`: one pid file and one log per port.
+
+- `daemon start` is idempotent. It records the pid only once `/_health` reports it, and exits `100` if the daemon does not come up or the port is taken.
+- `daemon stop` sends `SIGTERM` only when `/_health` reports the recorded pid, and waits for the process to exit. Stopping what is not running succeeds. It exits `110` and signals nothing for a server it cannot verify: a plain `serve`, a hung daemon, or one run by a supervisor or another user.
+- `daemon status` exits `0` when healthy and `3` otherwise.
+- There is no HTTP shutdown route.
+
+**Upgrading from an earlier build:** stop a running daemon with the old binary first (the new one has no record of it and refuses to stop it). `/tmp/boilerplate-cli-ui-machin.pid` is no longer used.
 
 ## API
 
@@ -88,6 +103,9 @@ PORT=3000 ./boilerplate-cli-ui-machin start      # or via $PORT
 | `GET /` | the web UI (HTML) |
 | `GET /api/status` | `{"status","port","uptime","version"}` |
 | `GET /api/health` | `{"status":"healthy"}` |
+| `GET /_health` | `{"ok":true,"service","pid","port"}` |
+| `GET /guide` | the guide (JSON) |
+| `GET /llms.txt` | short agent-facing README |
 
 ## Why machin
 

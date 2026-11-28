@@ -5,8 +5,8 @@
 //   cli-output-spec  — data on stdout, context on stderr, exit codes 80-119,
 //                      typed errors, help-json
 //   cli-guide-spec   — `guide`, embedded in the binary
-//   cli-daemon-spec  — `serve --host --port`, /_health, /_shutdown,
-//                      `daemon start|stop|status`
+//   cli-daemon-spec  — `serve --host --port`, /_health,
+//                      `daemon start|stop|status` (2.0)
 
 func has_flag(a, name) (f) {
     f = false
@@ -38,7 +38,12 @@ func flag_value(a, name, def) (val) {
 func resolve_port(a) (port) {
     p := flag_value(a, "--port", flag_value(a, "-port", env("PORT")))
     if p == "" { p = "8080" }
-    port = atoi(p)
+    port = parse_int(p)
+    // the port names the pid file, so a bad value must not turn into port 0
+    if port < 1 || port > 65535 || str(port) != p {
+        die(80, "invalid_argument", "port must be a number from 1 to 65535, got \"" + p + "\"",
+            "boilerplate-cli-ui-machin serve --port 8080")
+    }
 }
 
 // resolve_host: the default MUST be loopback (cli-daemon-spec §1). Serving the
@@ -55,16 +60,16 @@ func usage() {
     eprintln("")
     eprintln("commands:")
     eprintln("  serve [--host H] [--port N]   run the HTTP server in the foreground")
-    eprintln("  daemon start [--port N]       start it in the background")
-    eprintln("  daemon stop [--port N]        stop the background server")
-    eprintln("  daemon status [--port N]      report background server status")
+    eprintln("  daemon start [--host H] [--port N]   start it in the background")
+    eprintln("  daemon stop [--host H] [--port N]    stop the background server")
+    eprintln("  daemon status [--host H] [--port N]  report status (exit 3 if stopped)")
     eprintln("  guide [--human]               the embedded operator guide")
     eprintln("  help-json                     machine-readable command catalog")
     eprintln("  version [--json]              print the version")
     eprintln("  help                          show this help")
     eprintln("")
-    eprintln("endpoints: GET /  GET /api/status  GET /_health  POST /_shutdown")
-    eprintln("exit codes: 0 ok, 80-89 input, 90-99 state, 100-109 external, 110-119 internal")
+    eprintln("endpoints: GET /  GET /api/status  GET /api/health  GET /_health")
+    eprintln("exit codes: 0 ok, 3 status: stopped, 80-89 input, 90-99 state, 100-109 external, 110-119 internal")
 }
 
 func main() {
@@ -83,9 +88,9 @@ func main() {
         if sub == "start" {
             daemon_start(resolve_host(a), resolve_port(a))
         } else if sub == "stop" {
-            daemon_stop(resolve_port(a))
+            daemon_stop(resolve_host(a), resolve_port(a))
         } else if sub == "status" {
-            daemon_status(resolve_port(a))
+            daemon_status(resolve_host(a), resolve_port(a))
         } else {
             die(85, "unknown_command",
                 "unknown daemon subcommand \"" + sub + "\"",
@@ -132,11 +137,11 @@ func main() {
         return
     }
     if cmd == "stop" {
-        daemon_stop(resolve_port(a))
+        daemon_stop(resolve_host(a), resolve_port(a))
         return
     }
     if cmd == "status" {
-        daemon_status(resolve_port(a))
+        daemon_status(resolve_host(a), resolve_port(a))
         return
     }
 

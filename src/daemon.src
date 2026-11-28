@@ -1,138 +1,195 @@
-// Daemon lifecycle (cli-daemon-spec §4).
+// Daemon lifecycle (cli-daemon-spec 2.0, https://github.com/javimosch/cli-daemon-spec).
 //
-// The tool has an embedded HTTP server, so /_health is the source of truth and
-// the pid file is only a convenience for the log tail. Every subcommand is
-// idempotent and probes health rather than sleeping a fixed amount.
+// `daemon stop` signals SIGTERM, and only a process it has verified: the pid
+// that `daemon start` recorded must be the pid this service reports on
+// /_health. Anything it cannot verify is left running and reported with exit
+// 110. There is deliberately no HTTP shutdown route: behind a reverse proxy a
+// loopback bind is publicly reachable.
 //
-// Detaching uses the C FFI: fork/setsid, a pid file written with machin's fd
-// builtins over an FFI open(), and kill() to reap a stale process.
+// Detaching uses the C FFI: fork/setsid, dup2 onto a log file, kill().
 
-func pid_path() (p) { p = "/tmp/boilerplate-cli-ui-machin.pid" }
+func service_name() (s) { s = "boilerplate-cli-ui-machin" }
 
-// O_WRONLY|O_CREAT|O_TRUNC = 1|64|512 = 577, mode 0644 = 420
-func write_pid(pid) {
-    fd := open(pid_path(), 577, 420)
+// state_dir is per user (0700); the pid file and log are one per port.
+func state_dir() (d) { d = env("HOME") + "/.boilerplate-cli-ui-machin" }
+
+func pid_path(port) (p) { p = state_dir() + "/" + service_name() + "-" + str(port) + ".pid" }
+
+func log_path(port) (p) { p = state_dir() + "/" + service_name() + "-" + str(port) + ".log" }
+
+// dial_host: a wildcard bind is reached through the matching loopback.
+func dial_host(host) (h) {
+    h = host
+    if host == "0.0.0.0" { h = "127.0.0.1" }
+    if host == "::" { h = "::1" }
+}
+
+// host_is_local: a pid reported by another machine means nothing here. A named
+// address is local only if this machine can bind it.
+func host_is_local(host) (yes) {
+    yes = false
+    fd := listen_on(dial_host(host), 0)
     if fd >= 0 {
-        write(fd, str(pid))
         close(fd)
+        yes = true
     }
 }
 
-// O_RDONLY = 0; read() is machin's fd read builtin, atoi() is from libc.
-func read_pid() (pid) {
-    fd := open(pid_path(), 0, 0)
+// probe returns (status, pid) only for an answer from this service, else (0, 0).
+// It speaks HTTP over its own socket so the 500ms bound is explicit: some machin
+// releases ignore MFL_HTTP_TIMEOUT_MS, and a hung daemon must not hang the CLI.
+func probe(host, port) (status, pid) {
+    status = 0
     pid = 0
-    if fd >= 0 {
-        s := read(fd)
-        close(fd)
-        pid = atoi(s)
+    fd := dial(dial_host(host), port)
+    if fd < 0 { return }
+    socket_timeout(fd, 500)
+    write(fd, "GET /_health HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n")
+    raw := ""
+    n := 0
+    for n < 16 {   // bounded: a health answer is tiny
+        chunk := read(fd)
+        if chunk == "" { n = 16 } else { raw = raw + chunk  n = n + 1 }
+        if len(raw) > 8192 { n = 16 }
     }
+    close(fd)
+    head := index(raw, "\r\n\r\n")
+    sp := index(raw, " ")
+    if head < 0 || sp < 0 { return }
+    if has_prefix(raw, "HTTP/") == false { return }
+    st := parse_int(substr(raw, sp + 1, sp + 4))
+    if st != 200 && st != 503 { return }
+    body := substr(raw, head + 4, len(raw))
+    service, e1 := json_get(body, ".service")
+    if e1 != "" || service != json(service_name()) { return }
+    found, e2 := json_get(body, ".pid")
+    if e2 != "" { return }
+    status = st
+    pid = parse_int(found)
 }
 
-func health_url(port) (u) { u = "http://127.0.0.1:" + str(port) + "/_health" }
-
-// probe_health returns the health body, or "" if nothing is listening.
-func probe_health(port) (body) {
-    body = ""
-    status, b, err := http_get(health_url(port))
-    if len(err) > 0 { return }
-    if status != 200 { return }
-    body = b
+// accepting: something takes connections there, whether or not it answers.
+func accepting(host, port) (yes) {
+    fd := dial(dial_host(host), port)
+    yes = fd >= 0
+    if yes { close(fd) }
 }
 
-// wait_healthy polls /_health (every 100ms, 5s total) instead of sleeping a
-// fixed amount — cli-daemon-spec §4.
-func wait_healthy(port) (ok) {
-    ok = false
-    i := 0
-    while i < 50 {
-        if len(probe_health(port)) > 0 {
-            ok = true
-            return
-        }
-        sleep(100)
-        i = i + 1
-    }
+// alive is only trustworthy in the negative: false means the record is stale.
+// && does not short-circuit in every machin release, hence the nesting: kill
+// must never see a pid of 0 or below.
+func alive(pid) (yes) {
+    yes = false
+    if pid > 1 { yes = kill(pid, 0) == 0 }
 }
 
-func wait_gone(port) (ok) {
-    ok = false
-    i := 0
-    while i < 50 {
-        if len(probe_health(port)) == 0 {
-            ok = true
-            return
-        }
-        sleep(100)
-        i = i + 1
-    }
+func daemon_result(state, host, port) (j) {
+    j = "{\"ok\":true,\"daemon\":" + json(state) + ",\"host\":" + json(host) + ",\"port\":" + str(port)
 }
 
-// daemon_start is idempotent: if the port is already healthy it reports the
-// running instance and succeeds rather than racing a second process onto it.
+// daemon_start is idempotent: a healthy (or 503) instance is reported, not
+// duplicated. The pid is recorded only once /_health proves the child serves.
 func daemon_start(host, port) {
-    if len(probe_health(port)) > 0 {
-        println("{\"ok\":true,\"running\":true,\"already_running\":true,\"port\":" + str(port) + "}")
+    st, _ := probe(host, port)
+    if st != 0 {
+        println(daemon_result("already_running", host, port) + "}")
         return
     }
-
-    pid := fork()
-    if pid == 0 {
+    if accepting(host, port) {
+        die(100, "port_in_use",
+            "port " + str(port) + " is in use and does not answer as " + service_name(),
+            service_name() + " daemon start --port " + str(port + 1))
+    }
+    system("mkdir -p \"$HOME/.boilerplate-cli-ui-machin\" && chmod 700 \"$HOME/.boilerplate-cli-ui-machin\"")
+    logfile := log_path(port)
+    flush()
+    child := fork()
+    if child < 0 {
+        die(100, "fork_failed", "fork failed", service_name() + " serve --port " + str(port))
+    }
+    if child == 0 {
         setsid()
-        write_pid(getpid())
+        // Linux: O_WRONLY|O_CREAT|O_APPEND = 1089, mode 0600 = 384
+        lf := open(logfile, 1089, 384)
+        if lf >= 0 {
+            dup2(lf, 1)
+            dup2(lf, 2)
+            if lf > 2 { close(lf) }
+        }
+        devnull := open("/dev/null", 0, 0)
+        if devnull >= 0 {
+            dup2(devnull, 0)
+            if devnull > 2 { close(devnull) }
+        }
         serve(host, port)
-        return
+        exit(1)
     }
-
-    if wait_healthy(port) {
-        println("{\"ok\":true,\"running\":true,\"already_running\":false,\"pid\":" + str(pid) + ",\"port\":" + str(port) + "}")
-        return
+    i := 0
+    for i < 50 {
+        now_status, pid := probe(host, port)
+        if now_status == 200 && pid == child {
+            if write_file(pid_path(port), str(child)) >= 0 {
+                println(daemon_result("started", host, port) + ",\"pid\":" + str(child) + ",\"log\":" + json(logfile) + "}")
+                return
+            }
+            i = 50
+        }
+        sleep(100)
+        i = i + 1
     }
-
-    kill(pid, 15)
-    unlink(pid_path())
+    kill(child, 15)   // our own child: an unrecorded daemon could never be stopped
     die(100, "daemon_unhealthy",
-        "started pid " + str(pid) + " but /_health never answered on port " + str(port),
-        "boilerplate-cli-ui-machin serve --port " + str(port))
+        "daemon did not start on port " + str(port) + ", see " + logfile,
+        service_name() + " serve --port " + str(port))
 }
 
-// daemon_stop is a no-op success when nothing is running — an agent stopping
-// an already-stopped daemon has got what it wanted.
-func daemon_stop(port) {
-    if len(probe_health(port)) == 0 {
-        unlink(pid_path())
-        println("{\"ok\":true,\"running\":false,\"stopped\":false,\"port\":" + str(port) + "}")
-        return
-    }
-
-    status, body, err := http_request("POST", "http://127.0.0.1:" + str(port) + "/_shutdown", []string{}, "")
-    _ = body
-    if len(err) > 0 {
-        die(100, "shutdown_failed",
-            "POST /_shutdown failed: " + err,
-            "boilerplate-cli-ui-machin daemon status --port " + str(port))
-    }
-    if status != 200 {
-        die(100, "shutdown_refused",
-            "POST /_shutdown returned " + str(status),
-            "boilerplate-cli-ui-machin daemon status --port " + str(port))
-    }
-
-    if wait_gone(port) == false {
-        pid := read_pid()
-        if pid > 0 { kill(pid, 15) }
-    }
-    unlink(pid_path())
-    println("{\"ok\":true,\"running\":false,\"stopped\":true,\"port\":" + str(port) + "}")
+func stop_failed(etype, message, port) {
+    die(110, etype, message, service_name() + " daemon status --port " + str(port))
 }
 
-// daemon_status only ever reads: it never carries the shutdown token.
-func daemon_status(port) {
-    body := probe_health(port)
-    if len(body) == 0 {
-        println("{\"ok\":true,\"running\":false,\"port\":" + str(port) + "}")
+// daemon_stop is a no-op success when nothing is running. Success is confirmed
+// by the process exiting, never by health merely timing out.
+func daemon_stop(host, port) {
+    if host_is_local(host) == false {
+        stop_failed("not_local", "daemon stop only acts on this machine: run it on the server or use its supervisor", port)
+    }
+    path := pid_path(port)
+    rec := parse_int(trim(read_file(path)))
+    st, pid := probe(host, port)
+    if st == 0 {
+        if accepting(host, port) == false && alive(rec) == false {
+            unlink(path)
+            println("{\"ok\":true,\"daemon\":\"already_stopped\"}")
+            return
+        }
+        stop_failed("unverified", "cannot verify what is running (port " + str(port) + ", recorded pid " + str(rec) + " in " + path + "); nothing was signalled, inspect that process", port)
+    }
+    if rec <= 1 || pid != rec {
+        stop_failed("unmanaged", "the server on port " + str(port) + " was not started by `daemon start` for this user; stop it with whatever started it (supervisor, Ctrl-C)", port)
+    }
+    if kill(rec, 15) != 0 {
+        stop_failed("signal_failed", "could not signal pid " + str(rec), port)
+    }
+    i := 0
+    for i < 50 {
+        if alive(rec) == false {
+            unlink(path)
+            println("{\"ok\":true,\"daemon\":\"stopped\"}")
+            return
+        }
+        sleep(100)
+        i = i + 1
+    }
+    stop_failed("stop_timeout", "pid " + str(rec) + " did not exit within 5s", port)
+}
+
+// daemon_status only reads. Exit 0 = healthy, 3 = no healthy answer.
+func daemon_status(host, port) {
+    st, _ := probe(host, port)
+    if st == 200 {
+        println(daemon_result("running", host, port) + "}")
         return
     }
-    pid := read_pid()
-    println("{\"ok\":true,\"running\":true,\"pid\":" + str(pid) + ",\"port\":" + str(port) + "}")
+    println(daemon_result("stopped", host, port) + "}")
+    exit(3)
 }

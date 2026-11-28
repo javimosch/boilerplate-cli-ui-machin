@@ -9,11 +9,14 @@ MACHIN="${MACHIN:-machin}"
 command -v "$MACHIN" >/dev/null 2>&1 || { echo "error: '$MACHIN' not found (set MACHIN=/path/to/machin)"; exit 1; }
 
 # 1. Embed ui/index.html as an MFL function. JSON string escaping (", \, \n) is
-#    exactly MFL's string-literal escaping, so json.dumps yields a valid literal.
+#    MFL's string-literal escaping for ", \, \n, \r and \t, so json.dumps yields a
+#    valid literal as long as it does not \u-escape non-ASCII text.
 python3 - <<'PY' > src/ui_gen.src
-import json
-html = open('ui/index.html').read()
-print('func index_html() (h) { h = ' + json.dumps(html) + ' }')
+import json, sys
+html = open('ui/index.html', encoding='utf-8').read()
+# MFL has no \uXXXX escape: keep non-ASCII text as raw UTF-8.
+line = 'func index_html() (h) { h = ' + json.dumps(html, ensure_ascii=False) + ' }\n'
+sys.stdout.buffer.write(line.encode('utf-8'))
 PY
 
 # 2. Compose every source into one canonical .mfl, then 3. compile to native.

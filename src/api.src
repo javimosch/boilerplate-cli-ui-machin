@@ -1,4 +1,4 @@
-// JSON API: app status + the daemon health route.
+// JSON API: app status, the UI health card, and the daemon health route.
 
 type Status struct {
     status  string
@@ -13,6 +13,9 @@ func status_json(port, start) (j) {
     s := Status{"running", port, now() - start, version()}
     j = json(s)
 }
+
+// api_health_json feeds the UI's Health card.
+func api_health_json() (j) { j = "{\"status\":\"healthy\"}" }
 
 // health_json is the cli-daemon-spec §2 shape: {ok, service, pid}. Keep it
 // cheap — no database round trip, no dependency check.
